@@ -77,19 +77,52 @@ def get_meta(soup, **attrs):
     return tag.get("content", "").strip() if tag and tag.get("content") else None
 
 
-def extract_author(json_ld, soup):
-    author = json_ld.get("author")
-    if isinstance(author, list) and author:
-        author = author[0]
-    if isinstance(author, dict) and author.get("name"):
-        return author["name"]
-    if isinstance(author, str) and author.strip():
-        return author.strip()
+def get_all_meta(soup, **attrs):
+    tags = soup.find_all("meta", attrs=attrs)
+    return [t.get("content", "").strip() for t in tags if t.get("content", "").strip()]
 
-    meta_author = get_meta(soup, name="author") or get_meta(soup, property="article:author")
-    if meta_author:
-        return meta_author
-    return None
+
+def split_author_string(raw):
+    """Split a comma/'and'/'&'-joined author string into individual names.
+    Fragile by nature (e.g. 'Jane Smith, Jr.' would misparse) but handles
+    the common 'Jane Smith, John Doe' and 'Jane Smith and John Doe' cases."""
+    raw = re.sub(r"\s*&\s*", ", ", raw)
+    raw = re.sub(r"\s+and\s+", ", ", raw, flags=re.IGNORECASE)
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    return parts
+
+
+def extract_authors(json_ld, soup):
+    """Return a list of author name strings (possibly empty)."""
+    author = json_ld.get("author")
+    if isinstance(author, dict):
+        author = [author]
+
+    if isinstance(author, list) and author:
+        names = []
+        for a in author:
+            if isinstance(a, dict) and a.get("name"):
+                names.append(a["name"].strip())
+            elif isinstance(a, str) and a.strip():
+                names.append(a.strip())
+        if names:
+            return names
+
+    if isinstance(author, str) and author.strip():
+        return split_author_string(author.strip())
+
+    # Fallback: some sites repeat <meta name="author"> once per author
+    meta_authors = get_all_meta(soup, name="author")
+    if len(meta_authors) > 1:
+        return meta_authors
+    if len(meta_authors) == 1:
+        return split_author_string(meta_authors[0])
+
+    meta_article_author = get_meta(soup, property="article:author")
+    if meta_article_author:
+        return split_author_string(meta_article_author)
+
+    return []
 
 
 def extract_publisher(json_ld):
@@ -147,7 +180,7 @@ def looks_like_news(json_ld, soup):
         return True
     if soup.find("meta", property="og:type", content=re.compile("article")):
         return True
-    if json_ld.get("datePublished") and extract_author(json_ld, soup):
+    if json_ld.get("datePublished") and extract_authors(json_ld, soup):
         return True
     return False
 
@@ -161,7 +194,7 @@ def extract_metadata(html, url):
 
     return {
         "title": extract_title(json_ld, soup),
-        "author": extract_author(json_ld, soup),
+        "authors": extract_authors(json_ld, soup),
         "publisher": extract_publisher(json_ld),
         "site_name": extract_site_name(json_ld, soup, url),
         "date": extract_date(json_ld, soup),
@@ -240,17 +273,31 @@ def split_name(full_name):
     return " ".join(parts[:-1]), parts[-1]
 
 
-def build_citation(meta, template_type, page_status=None, archive_info=None):
+def build_citation(meta, template_type, page_status=None, archive_info=None, display_authors=None):
     fields = []
     fields.append(("url", escape_value(meta["url"])))
     if meta.get("title"):
         fields.append(("title", escape_value(meta["title"])))
 
-    first, last = split_name(meta.get("author"))
-    if last:
-        fields.append(("last", escape_value(last)))
-        if first:
-            fields.append(("first", escape_value(first)))
+    authors = meta.get("authors") or []
+    shown_authors = authors[:display_authors] if display_authors else authors
+
+    if len(shown_authors) == 1:
+        # single author: use the unnumbered last=/first= form, standard convention
+        first, last = split_name(shown_authors[0])
+        if last:
+            fields.append(("last", escape_value(last)))
+            if first:
+                fields.append(("first", escape_value(first)))
+    elif len(shown_authors) > 1:
+        for i, name in enumerate(shown_authors, start=1):
+            first, last = split_name(name)
+            if last:
+                fields.append((f"last{i}", escape_value(last)))
+                if first:
+                    fields.append((f"first{i}", escape_value(first)))
+        if display_authors and len(authors) > display_authors:
+            fields.append(("display-authors", "etal"))
 
     if meta.get("date"):
         fields.append(("date", meta["date"]))
@@ -302,6 +349,10 @@ def main():
         help="Like --archive, but request a new Save Page Now capture if no recent snapshot exists"
     )
     parser.add_argument("-o", "--output", help="Write citation to this file instead of stdout")
+    parser.add_argument(
+        "--display-authors", type=int, default=None, metavar="N",
+        help="List only the first N authors, then add |display-authors=etal"
+    )
 
     args = parser.parse_args()
     do_archive = args.archive or args.archive_fresh
@@ -333,7 +384,7 @@ def main():
         if not archive_info:
             print("warning: no archive snapshot found/created; omitting archive params.", file=sys.stderr)
 
-    citation = build_citation(meta, template_type, page_status, archive_info)
+    citation = build_citation(meta, template_type, page_status, archive_info, args.display_authors)
 
     if args.output:
         with open(args.output, "w", encoding="utf-8") as f:
